@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/memfd.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -108,33 +109,63 @@ static const char* const kAllowlistedPackages[] = {
     nullptr
 };
 
-static bool compute_allowlisted() {
+static const PrefixEntry kAllowlistedPackagePrefixes[] = {
+    PE("org.lineageos."),
+    PE("com.android.axion."),
+    PE("com.axion."),
+    {nullptr, 0}
+};
+
+static bool is_transient_zygote_name(const char* cmd) {
+    if (strcmp(cmd, "<pre-initialized>") == 0 ||
+        strncmp(cmd, "zygote", 6) == 0 ||
+        strncmp(cmd, "app_process", 11) == 0 ||
+        strncmp(cmd, "usap", 4) == 0) {
+        return true;
+    }
+    const char* sub = strstr(cmd, "_zygote");
+    return sub != nullptr;
+}
+
+static bool evaluate_process_allowlist(bool* cacheable) {
+    *cacheable = false;
     int fd = raw_openat("/proc/self/cmdline", O_RDONLY);
-    if (fd < 0) return false;
+    if (fd < 0) return true;
 
     char cmdline[256];
     ssize_t n = raw_read(fd, cmdline, sizeof(cmdline) - 1);
     raw_close(fd);
-    if (n <= 0) return false;
+    if (n <= 0 || cmdline[0] == '\0') return true;
     cmdline[n] = '\0';
 
     char* colon = strchr(cmdline, ':');
     if (colon) *colon = '\0';
 
+    if (is_transient_zygote_name(cmdline)) return true;
+
+    *cacheable = true;
     for (const char* const* p = kAllowlistedPackages; *p; ++p) {
         if (strcmp(cmdline, *p) == 0) return true;
+    }
+    for (const PrefixEntry* p = kAllowlistedPackagePrefixes; p->str; ++p) {
+        if (strncmp(cmdline, p->str, p->len) == 0) return true;
     }
     return false;
 }
 
 static bool is_allowlisted_process() {
-    static pid_t cached_pid = -1;
-    static bool cached_value = false;
+    static _Atomic(pid_t) cached_pid = -1;
+    static _Atomic(bool) cached_value = false;
     pid_t cur = getpid();
-    if (cur == cached_pid) return cached_value;
-    bool result = compute_allowlisted();
-    cached_value = result;
-    cached_pid = cur;
+    if (atomic_load_explicit(&cached_pid, memory_order_acquire) == cur) {
+        return atomic_load_explicit(&cached_value, memory_order_relaxed);
+    }
+    bool cacheable = false;
+    bool result = evaluate_process_allowlist(&cacheable);
+    if (cacheable) {
+        atomic_store_explicit(&cached_value, result, memory_order_relaxed);
+        atomic_store_explicit(&cached_pid, cur, memory_order_release);
+    }
     return result;
 }
 
@@ -218,14 +249,20 @@ bool custom_rom_hide_should_block_at(int dirfd, const char* path) {
         return custom_rom_hide_should_block(path);
     }
 
-    if (dirfd == AT_FDCWD) return false;
+    if (dirfd == AT_FDCWD || !is_app_process()) return false;
 
+    int saved_errno = errno;
     char dir_path[256];
-    if (!resolve_fd_path(dirfd, dir_path, sizeof(dir_path))) return false;
+    if (!resolve_fd_path(dirfd, dir_path, sizeof(dir_path))) {
+        errno = saved_errno;
+        return false;
+    }
 
     char full_path[512];
-    snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, path);
-    return custom_rom_hide_should_block(full_path);
+    int n = snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, path);
+    bool blocked = (n > 0 && static_cast<size_t>(n) < sizeof(full_path)) && is_rom_path(full_path);
+    errno = saved_errno;
+    return blocked;
 }
 
 bool custom_rom_hide_should_filter_dirent(int dirfd, const char* name) {
@@ -374,6 +411,7 @@ static int filter_file_lines(const char* path, ProcFilterType type) {
 }
 
 int custom_rom_hide_filter_proc(const char* path) {
+    if (!path || path[0] != '/') return -1;
     if (!is_app_process()) return -1;
 
     ProcFilterType type = get_proc_filter_type(path);
@@ -414,7 +452,7 @@ static bool is_sepolicy_context_file(const char* path) {
 }
 
 int custom_rom_hide_filter_sepolicy(const char* path) {
-    if (!path) return -1;
+    if (!path || path[0] != '/') return -1;
     if (!is_app_process()) return -1;
     if (!is_sepolicy_context_file(path)) return -1;
 
@@ -463,10 +501,9 @@ static const char* const kSpoofedEmptyProps[] = {
     "ro.lineage.build.version",
     "ro.cm.build.version",
     "ro.modversion",
-    "init.svc_debug_pid.adb_root",
     "init.svc_debug_pid.adbd",
+    "init.svc_debug_pid.adb_root",
     "init.svc.adb_root",
-    "init.svc.adbd",
     "service.adb.root",
     nullptr
 };
@@ -484,6 +521,8 @@ static const PropOverride kSpoofedValueProps[] = {
     {"ro.adb.secure", "1"},
     {"persist.sys.usb.config", "mtp"},
     {"sys.usb.config", "mtp"},
+    {"sys.usb.state", "mtp"},
+    {"init.svc.adbd", "stopped"},
     {nullptr, nullptr}
 };
 
